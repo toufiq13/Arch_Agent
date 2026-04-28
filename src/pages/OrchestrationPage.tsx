@@ -29,7 +29,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { motion, AnimatePresence } from "motion/react";
-import { getArchitectStream, getCostEstimation, generateDesignImage, generateProjectTitle, type CostBreakdown } from "@/src/lib/gemini";
+import { getArchitectStream, getCostEstimation, generateDesignImage, generateMultipleDesignImages, generateProjectTitle, type CostBreakdown } from "@/src/lib/gemini";
 import { cn } from "@/lib/utils";
 import AnoAI from "@/src/components/ui/animated-shader-background";
 import { Logo } from "@/src/components/Logo";
@@ -45,7 +45,8 @@ interface ProjectSession {
   messages: Message[];
   designPrompt: string | null;
   designImage: string | null;
-  model3DUrl: string | null; // Added
+  designImages: string[];  // Multiple generated variants
+  model3DUrl: string | null;
   costBreakdown: null | CostBreakdown;
   timestamp: number;
 }
@@ -209,6 +210,7 @@ export default function OrchestrationPage() {
       messages: [],
       designPrompt: null,
       designImage: null,
+      designImages: [],
       model3DUrl: null,
       costBreakdown: null,
       timestamp: Date.now(),
@@ -242,6 +244,7 @@ export default function OrchestrationPage() {
         messages: [],
         designPrompt: null,
         designImage: null,
+        designImages: [],
         model3DUrl: null,
         costBreakdown: null,
         timestamp: Date.now(),
@@ -320,8 +323,13 @@ export default function OrchestrationPage() {
     handleEstimateCost(prompt, undefined, targetSessionId);
 
     try {
-      const imageUrl = await generateDesignImage(prompt, imageSize);
-      updateSession(targetSessionId, { designImage: imageUrl });
+      // Generate 4 design variants in parallel
+      const images = await generateMultipleDesignImages(prompt, 4, imageSize);
+      updateSession(targetSessionId, { 
+        designImages: images, 
+        designImage: images[0],  // Auto-select first variant
+        model3DUrl: null          // Reset 3D when regenerating
+      });
       triggerSuccessFeedback();
     } catch (error) {
       console.error(error);
@@ -342,6 +350,11 @@ export default function OrchestrationPage() {
         body: JSON.stringify({ imageUrl })
       });
       const data = await response.json();
+      if (!response.ok) {
+        console.error("3D generation API error:", data);
+        alert(`3D generation failed: ${data.error || 'Unknown error'}`);
+        return;
+      }
       if (data.modelUrl) {
         updateSession(targetSessionId, { model3DUrl: data.modelUrl });
         setShow3D(true);
@@ -349,6 +362,7 @@ export default function OrchestrationPage() {
       }
     } catch (e) {
       console.error("3D model generation failed", e);
+      alert("3D generation failed. Check the server console for details.");
     } finally {
       setIsGenerating3D(false);
     }
@@ -911,69 +925,131 @@ export default function OrchestrationPage() {
                           "{currentSession.designPrompt}"
                         </p>
                       </div>
-                      {!currentSession.designImage && !isGeneratingImage && (
+                      {(!currentSession.designImages || currentSession.designImages.length === 0) && !isGeneratingImage && (
                         <div className="mt-3">
                            <Button 
                             onClick={() => handleGenerateDesign(currentSession.designPrompt!)}
                             className="bg-white text-black hover:bg-white/90 w-full rounded-lg text-xs font-bold h-9"
                           >
-                            Generate Visualization
+                            Generate 4 Design Variants
                           </Button>
                         </div>
                       )}
                     </CardContent>
                   </Card>
 
-                  <div className="flex items-center justify-between mb-4">
-                      <h3 className="text-xs font-bold uppercase tracking-[0.2em] text-white/40">Generated Design</h3>
-                      <div className="flex items-center gap-2">
-                        {currentSession?.designImage && !currentSession?.model3DUrl && (
+                  {/* ── Thumbnail Gallery: 4 Variants ── */}
+                  {isGeneratingImage && (
+                    <div className="flex flex-col items-center justify-center py-16 space-y-4">
+                      <LoadingBreadcrumb text="Generating 4 Design Variants..." className="text-white scale-125" />
+                      <p className="text-[10px] uppercase tracking-[0.3em] text-white/30 font-bold">This may take 15–30 seconds</p>
+                    </div>
+                  )}
+
+                  {!isGeneratingImage && currentSession.designImages && currentSession.designImages.length > 0 && (
+                    <div className="shrink-0 space-y-4">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-bold uppercase tracking-[0.2em] text-white/40">
+                          Select Your Favorite — {currentSession.designImages.length} Variants
+                        </h3>
+                        <Button 
+                          onClick={() => handleGenerateDesign(currentSession.designPrompt!)}
+                          disabled={isGeneratingImage}
+                          size="sm"
+                          className="h-7 text-[10px] tracking-wider uppercase font-bold bg-white/10 text-white hover:bg-white/20 border border-white/10"
+                        >
+                          ⟳ Regenerate All
+                        </Button>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        {currentSession.designImages.map((img, idx) => (
+                          <motion.div
+                            key={idx}
+                            whileHover={{ scale: 1.04 }}
+                            whileTap={{ scale: 0.97 }}
+                            onClick={() => updateSession(currentSessionId!, { designImage: img, model3DUrl: null })}
+                            className={cn(
+                              "relative rounded-2xl overflow-hidden border-2 cursor-pointer transition-all aspect-square shadow-lg",
+                              currentSession.designImage === img 
+                                ? "border-[#A8FF00] shadow-[0_0_25px_rgba(168,255,0,0.25)] ring-2 ring-[#A8FF00]/20" 
+                                : "border-white/10 hover:border-white/30 opacity-60 hover:opacity-100"
+                            )}
+                          >
+                            <img src={img} alt={`Design variant ${idx + 1}`} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                            {currentSession.designImage === img && (
+                              <div className="absolute top-2 right-2 bg-[#A8FF00] text-black rounded-full p-1.5 shadow-lg">
+                                <Check className="h-3 w-3" />
+                              </div>
+                            )}
+                            <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-3 pt-8">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-white/90">Variant {idx + 1}</span>
+                            </div>
+                          </motion.div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* ── Selected Design Preview + 3D Controls ── */}
+                  {currentSession.designImage && !isGeneratingImage && (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-bold uppercase tracking-[0.2em] text-white/40">Selected Design Preview</h3>
+                        <div className="flex items-center gap-2">
+                          {!currentSession?.model3DUrl && (
                             <Button 
                               onClick={() => handleGenerate3D(currentSession.designImage!)} 
                               disabled={isGenerating3D}
                               size="sm" 
                               className="h-7 text-[10px] tracking-wider uppercase font-bold bg-[#A8FF00] text-black hover:bg-[#8CD300] transition-colors"
                             >
-                                {isGenerating3D ? "Generating 3D..." : "Generate 3D"}
+                              {isGenerating3D ? "Generating 3D..." : "Generate 3D"}
                             </Button>
-                        )}
-                        <button
-                          onClick={() => setShow3D(!show3D)}
-                          className={cn(
-                            "px-3 py-1 text-[10px] font-bold rounded-lg transition-all border",
-                            show3D ? "bg-white text-black border-white" : "border-white/20 text-white/60 hover:bg-white/10"
                           )}
-                        >
-                          {show3D ? "View 2D" : "View 3D"}
-                        </button>
+                          {currentSession?.model3DUrl && (
+                            <button
+                              onClick={() => setShow3D(!show3D)}
+                              className={cn(
+                                "px-3 py-1 text-[10px] font-bold rounded-lg transition-all border",
+                                show3D ? "bg-white text-black border-white" : "border-white/20 text-white/60 hover:bg-white/10"
+                              )}
+                            >
+                              {show3D ? "View 2D" : "View 3D"}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  
-                  <div className="flex-[2] relative rounded-[2.5rem] overflow-hidden border border-white/10 bg-white/5 min-h-[500px] group shadow-2xl cursor-pointer" onClick={() => {
-                        if (currentSession?.designImage && !show3D) {
-                          setSelectedImage(currentSession.designImage);
-                        }
-                      }}>
-                    {isGeneratingImage ? (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/80 backdrop-blur-md z-20">
-                        <LoadingBreadcrumb text="Visualizing Concept..." className="text-white scale-125" />
+                    
+                      <div 
+                        className={`flex-[2] relative rounded-[2.5rem] overflow-hidden border border-white/10 bg-white/5 min-h-[500px] group shadow-2xl ${show3D && currentSession?.model3DUrl ? '' : 'cursor-pointer'}`}
+                        onClick={() => {
+                            if (currentSession?.designImage && !(show3D && currentSession?.model3DUrl)) {
+                              setSelectedImage(currentSession.designImage);
+                            }
+                          }}>
+                        {show3D && currentSession?.model3DUrl ? (
+                          <ModelViewer modelUrl={currentSession.model3DUrl} prompt={currentSession?.designPrompt || ""} />
+                        ) : (
+                          <img 
+                            src={currentSession.designImage} 
+                            alt="Selected Design" 
+                            className="w-full h-full object-cover transition-transform duration-1000 group-hover:scale-105"
+                            referrerPolicy="no-referrer"
+                          />
+                        )}
                       </div>
-                    ) : show3D ? (
-                       <ModelViewer modelUrl={currentSession?.model3DUrl || undefined} prompt={currentSession?.designPrompt || ""} />
-                    ) : currentSession?.designImage ? (
-                      <img 
-                        src={currentSession.designImage} 
-                        alt="Generated Design" 
-                        className="w-full h-full object-cover transition-transform duration-1000 group-hover:scale-105"
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center text-white/10">
+                    </>
+                  )}
+
+                  {/* Empty state when no images yet and not generating */}
+                  {!currentSession.designImage && !isGeneratingImage && (!currentSession.designImages || currentSession.designImages.length === 0) && (
+                    <div className="flex-[2] relative rounded-[2.5rem] overflow-hidden border border-white/10 bg-white/5 min-h-[500px] flex items-center justify-center">
+                      <div className="flex flex-col items-center text-white/10">
                         <ImageIcon className="h-24 w-24 mb-6 opacity-50" />
                         <p className="text-sm font-bold uppercase tracking-[0.2em]">Visualization Engine Ready</p>
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1014,8 +1090,8 @@ export default function OrchestrationPage() {
               transition={{ type: "spring", damping: 25, stiffness: 300 }}
               className="relative overflow-hidden rounded-[2.5rem] border border-white/20 shadow-2xl bg-black aspect-video"
             >
-              {show3D ? (
-                <ModelViewer modelUrl={currentSession?.model3DUrl || undefined} prompt={currentSession?.designPrompt || ""} />
+              {show3D && currentSession?.model3DUrl ? (
+                <ModelViewer modelUrl={currentSession.model3DUrl} prompt={currentSession?.designPrompt || ""} />
               ) : (
                 <img 
                   src={selectedImage} 

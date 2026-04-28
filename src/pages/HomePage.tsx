@@ -62,13 +62,13 @@ const FEATURED_DESIGNS = [
   {
     title: "Modern Multi-Level Ceiling",
     location: "Oslo, Norway",
-    image: "https://images.unsplash.com/photo-1512918728022-b59368d14c68?q=80&w=2070&auto=format&fit=crop",
+    image: "/showcase/ceiling.webp",
     category: "Ceiling"
   },
   {
     title: "High-End Walnut Door Interior",
     location: "Milan, Italy",
-    image: "https://images.unsplash.com/photo-1595526114890-7360563223e7?q=80&w=2070&auto=format&fit=crop",
+    image: "/showcase/door.webp",
     category: "Doors"
   },
   {

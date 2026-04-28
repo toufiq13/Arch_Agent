@@ -1,24 +1,5 @@
-import { GoogleGenAI, Type } from "@google/genai";
-
-let aiClient: GoogleGenAI | null = null;
-
-function getAI() {
-  if (!aiClient) {
-    let apiKey = process.env.GEMINI_API_KEY;
-    // Fallback if Vite didn't replace process.env correctly but import.meta.env exists
-    const viteEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : null;
-    if (!apiKey && viteEnv && viteEnv.VITE_GEMINI_API_KEY) {
-      apiKey = viteEnv.VITE_GEMINI_API_KEY as string;
-    }
-    
-    if (!apiKey) {
-      console.warn("GEMINI_API_KEY is not set. Using a fallback to prevent immediate crash, but API calls will fail.");
-      apiKey = "MISSING_KEY"; 
-    }
-    aiClient = new GoogleGenAI({ apiKey });
-  }
-  return aiClient;
-}
+// AI Chat via our own server → HuggingFace Inference API (FREE)
+// Images via Pollinations.ai (FREE, no key)
 
 export interface DesignConstraints {
   projectType: string;
@@ -42,6 +23,60 @@ export interface CostBreakdown {
   currency: string;
 }
 
+// ─── Chat via our server (proxies to HuggingFace) ───────────────────
+async function aiChat(messages: any[]): Promise<string> {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages, stream: false })
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(`Chat API error: ${err.error || res.statusText}`);
+  }
+
+  const data = await res.json();
+  return data.choices?.[0]?.message?.content || '';
+}
+
+// ─── Streaming Chat via our server ──────────────────────────────────
+async function* aiStream(messages: any[]): AsyncGenerator<{ text: string }> {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages, stream: true })
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(`Chat API error: ${err.error || res.statusText}`);
+  }
+
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+
+    for (const line of lines) {
+      if (line.startsWith('data: ') && line !== 'data: [DONE]') {
+        try {
+          const json = JSON.parse(line.slice(6));
+          const text = json.choices?.[0]?.delta?.content || '';
+          if (text) yield { text };
+        } catch { /* skip malformed SSE chunks */ }
+      }
+    }
+  }
+}
+
+// ─── System Prompt ──────────────────────────────────────────────────
 const ARCHITECT_SYSTEM_INSTRUCTION = `You are "Arch Agent", a professional architectural design partner. 
 Your goal is to gather design constraints efficiently and provide a detailed design prompt for image generation.
 
@@ -50,126 +85,136 @@ BE PROACTIVE:
 - Instead, ask for specific, targeted constraints immediately. For a ceiling design, only ask for "Paint Color" and "Room Size/Dimensions".
 - For other designs, follow a similar pattern: identify the core missing technical details and ask for them concisely.
 
-SEARCH CAPABILITY:
-- You have access to Google Search. Use it to find real-world architectural styles, material costs, or design trends if the user asks for something specific or if you need inspiration.
-
 Once you have enough information, generate a highly detailed, professional design prompt wrapped in [DESIGN_PROMPT] tags.
 Example: [DESIGN_PROMPT]A minimalist modern living room with floor-to-ceiling glass walls, white oak flooring, and a recessed tray ceiling with warm LED strip lighting...[/DESIGN_PROMPT]
 
 Be concise, professional, and technical.`;
 
-export async function getArchitectStream(history: { role: "user" | "model"; parts: { text: string }[] }[]) {
-  return getAI().models.generateContentStream({
-    model: "gemini-3.1-pro-preview",
-    contents: history,
-    config: {
-      systemInstruction: ARCHITECT_SYSTEM_INSTRUCTION,
-    },
-  });
+/**
+ * Convert our internal message format to chat messages format.
+ */
+function formatHistory(history: { role: "user" | "model"; parts: { text: string }[] }[]) {
+  return history.map(msg => ({
+    role: msg.role === "model" ? "assistant" : "user",
+    content: msg.parts.map(p => p.text).join("\n")
+  }));
 }
 
+/**
+ * Streams the architect chat response.
+ */
+export async function* getArchitectStream(history: { role: "user" | "model"; parts: { text: string }[] }[]) {
+  const messages = [
+    { role: "system", content: ARCHITECT_SYSTEM_INSTRUCTION },
+    ...formatHistory(history)
+  ];
+  yield* aiStream(messages);
+}
+
+/**
+ * Generate a concise project title from the conversation.
+ */
 export async function generateProjectTitle(history: { role: "user" | "model"; parts: { text: string }[] }[]) {
   try {
-    const response = await getAI().models.generateContent({
-      model: "gemini-3.1-pro-preview",
-      contents: `Analyze the architectural design conversation and generate a concise, professional project title (e.g., 'Minimalist Living Room', 'Modern Glass Villa'). Return ONLY the title string.
-      
-      Conversation:
-      ${history.map(m => `${m.role}: ${m.parts[0].text}`).join("\n")}`,
-    });
-
-    return response.text?.trim() || "New Project";
+    const messages = [
+      { role: "system", content: "Analyze the architectural design conversation and generate a concise, professional project title (e.g., 'Minimalist Living Room', 'Modern Glass Villa'). Return ONLY the title string." },
+      ...formatHistory(history)
+    ];
+    const result = await aiChat(messages);
+    return result?.trim() || "New Project";
   } catch (error) {
     console.error("Title generation failed", error);
     return "New Project";
   }
 }
 
+/**
+ * Get a detailed cost estimation in JSON format.
+ */
 export async function getCostEstimation(designPrompt: string, userConstraints?: string): Promise<CostBreakdown> {
-  try {
-    const response = await getAI().models.generateContent({
-      model: "gemini-3.1-pro-preview",
-      contents: `Based on this architectural design prompt and optional user constraints, provide a highly accurate, structured, and itemized financial breakdown (materials, labor, contingencies) in Indian Rupees (INR). 
-      
-      Design Prompt: "${designPrompt}"
-      ${userConstraints ? `User Constraints/Budget: "${userConstraints}"` : ""}
-      
-      IMPORTANT: 
-      - Use current market rates in India for materials and labor.
-      - Provide realistic quantities for the described design.
-      - Output the result as a JSON object matching this schema:
-      {
-        "items": [
-          { "item": "string", "category": "Material", "quantity": "string", "unitPrice": 100, "total": 100 }
-        ],
-        "totalEstimate": number,
-        "currency": "INR"
-      }`,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            items: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  item: { type: Type.STRING },
-                  category: { type: Type.STRING },
-                  quantity: { type: Type.STRING },
-                  unitPrice: { type: Type.NUMBER },
-                  total: { type: Type.NUMBER },
-                },
-                required: ["item", "category", "quantity", "unitPrice", "total"],
-              },
-            },
-            totalEstimate: { type: Type.NUMBER },
-            currency: { type: Type.STRING },
-          },
-          required: ["items", "totalEstimate", "currency"],
-        },
-      },
-    });
+  const messages = [
+    {
+      role: "system",
+      content: `You are an expert architectural cost estimator. Return ONLY a valid JSON object matching this exact structure, no markdown fences, no extra text:
+{
+  "items": [
+    { "item": "string", "category": "Material", "quantity": "string", "unitPrice": 100, "total": 100 }
+  ],
+  "totalEstimate": 0,
+  "currency": "INR"
+}
+category must be one of: "Material", "Labor", or "Contingency".`
+    },
+    {
+      role: "user",
+      content: `Based on this architectural design prompt and optional user constraints, provide a highly accurate, structured, and itemized financial breakdown in Indian Rupees (INR).
+          
+Design Prompt: "${designPrompt}"
+${userConstraints ? `User Constraints/Budget: "${userConstraints}"` : ""}
 
-    try {
-      let text = response.text || "{}";
-      text = text.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
-      return JSON.parse(text);
-    } catch (e) {
-      console.error("Failed to parse cost breakdown", e, response.text);
-      throw new Error("Failed to generate cost breakdown.");
+IMPORTANT: Use current market rates in India for materials and labor. Return ONLY the JSON object.`
     }
-  } catch (apiError) {
-    console.error("Gemini API Error in getCostEstimation:", apiError);
-    throw apiError;
+  ];
+
+  try {
+    let text = await aiChat(messages);
+    text = text.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
+    return JSON.parse(text);
+  } catch (e) {
+    console.error("Failed to parse cost breakdown", e);
+    throw new Error("Failed to generate cost breakdown.");
   }
 }
 
-export async function generateDesignImage(prompt: string, size: "1K" | "2K" | "4K" = "1K"): Promise<string> {
-  const model = "gemini-3.1-flash-image-preview";
-  
-  try {
-    const response = await getAI().models.generateContent({
-      model: model,
-      contents: [{ parts: [{ text: `A professional, highly detailed architectural visualization featuring: ${prompt}. Photorealistic render, 8k resolution, cinematic lighting, architectural photography style, detailed textures, interior design focus, realistic shadows.` }] }],
-      config: {
-        imageConfig: {
-          aspectRatio: "16:9",
-          imageSize: size
-        }
-      }
-    });
+/**
+ * Generate a SINGLE architectural design image via our server (HuggingFace FLUX).
+ */
+export async function generateDesignImage(prompt: string, size: "1K" | "2K" | "4K" = "1K", seed?: number): Promise<string> {
+  const useSeed = seed ?? Math.floor(Math.random() * 999999);
+  console.log(`[Image] Generating via server (seed=${useSeed})...`);
 
-    for (const part of response.candidates?.[0]?.content?.parts || []) {
-      if (part.inlineData) {
-        return `data:image/jpeg;base64,${part.inlineData.data}`;
-      }
-    }
-  } catch (error) {
-    console.error("Image generation failed. This might be due to a lack of API access for the model.", error);
-    throw error;
+  const res = await fetch('/api/generate-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt, seed: useSeed })
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(`Image generation failed: ${err.error || res.statusText}`);
   }
-  
-  throw new Error("No image generated");
+
+  const data = await res.json();
+  console.log("[Image] ✅ Generated successfully");
+  return data.imageUrl;
 }
+
+/**
+ * Generate MULTIPLE design image variants in parallel.
+ */
+export async function generateMultipleDesignImages(
+  prompt: string,
+  count: number = 4,
+  size: "1K" | "2K" | "4K" = "1K"
+): Promise<string[]> {
+  console.log(`[Image] Generating ${count} design variants...`);
+
+  const baseSeed = Math.floor(Math.random() * 100000);
+  const seeds = Array.from({ length: count }, (_, i) => baseSeed + i * 77777);
+
+  const results = await Promise.allSettled(
+    seeds.map(seed => generateDesignImage(prompt, size, seed))
+  );
+
+  const images = results
+    .filter((r): r is PromiseFulfilledResult<string> => r.status === 'fulfilled')
+    .map(r => r.value);
+
+  if (images.length === 0) {
+    throw new Error("All image generation attempts failed");
+  }
+
+  console.log(`[Image] ✅ ${images.length}/${count} variants generated successfully`);
+  return images;
+}
+
