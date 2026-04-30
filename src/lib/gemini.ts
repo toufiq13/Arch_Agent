@@ -218,3 +218,38 @@ export async function generateMultipleDesignImages(
   return images;
 }
 
+// ─── Enhance Prompt with Style Keywords (from StudioAI) ─────────────
+/**
+ * Takes a simple user prompt and style keywords, and enhances them into a
+ * highly detailed, professional-grade prompt for AI image generation.
+ * Uses the chat API to leverage Gemini for intelligent prompt engineering.
+ * SAFE: Never throws — always returns a valid prompt string.
+ */
+export async function enhancePrompt(userPrompt: string, styleKeywords: string): Promise<string> {
+  // Always return the original prompt as a minimum
+  if (!userPrompt || !userPrompt.trim()) return userPrompt || '';
+  
+  try {
+    const messages = [
+      {
+        role: "system",
+        content: `You are a professional architectural and interior design prompt engineer. 
+        Your task is to take a simple user prompt and a style preference, and combine them into a highly detailed, professional-grade prompt for an AI image generator to create a stunning architectural visualization.
+        The output should describe lighting, materials, composition, and specific architectural details.
+        Return ONLY the enhanced prompt string. No conversational filler.`
+      },
+      {
+        role: "user",
+        content: `User Wish: ${userPrompt}\nStyle: ${styleKeywords}\n\nReturn ONLY the enhanced prompt string.`
+      }
+    ];
+    const result = await aiChat(messages);
+    const enhanced = result?.trim();
+    // Only use the enhanced result if it's non-empty and actually has meaningful content
+    return (enhanced && enhanced.length > 10) ? enhanced : userPrompt;
+  } catch (error) {
+    console.warn("[Style] Prompt enhancement failed, using original prompt:", error);
+    return userPrompt;
+  }
+}
+

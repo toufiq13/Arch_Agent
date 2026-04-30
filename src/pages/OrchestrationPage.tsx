@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, type MouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { ModelViewer } from "@/src/components/ModelViewer";
+import Viewer3D from "@/src/components/Viewer3D";
 import { 
   Plus, 
   Send, 
@@ -20,6 +20,7 @@ import {
   Share2,
   Mail,
   MessageCircle,
+  Palette,
   X
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -29,10 +30,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { motion, AnimatePresence } from "motion/react";
-import { getArchitectStream, getCostEstimation, generateDesignImage, generateMultipleDesignImages, generateProjectTitle, type CostBreakdown } from "@/src/lib/gemini";
+import { getArchitectStream, getCostEstimation, generateDesignImage, generateMultipleDesignImages, generateProjectTitle, enhancePrompt, type CostBreakdown } from "@/src/lib/gemini";
 import { cn } from "@/lib/utils";
 import AnoAI from "@/src/components/ui/animated-shader-background";
 import { Logo } from "@/src/components/Logo";
+import { STYLE_PRESETS, type StylePreset, type DesignConcept } from "@/src/types";
 
 interface Message {
   role: "user" | "model";
@@ -46,7 +48,6 @@ interface ProjectSession {
   designPrompt: string | null;
   designImage: string | null;
   designImages: string[];  // Multiple generated variants
-  model3DUrl: string | null;
   costBreakdown: null | CostBreakdown;
   timestamp: number;
 }
@@ -118,7 +119,6 @@ export default function OrchestrationPage() {
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [isGeneratingImage, setIsGeneratingImage] = useState(false);
-  const [isGenerating3D, setIsGenerating3D] = useState(false);
   const [isEstimatingCost, setIsEstimatingCost] = useState(false);
   const [costInput, setCostInput] = useState("");
   const [streamingText, setStreamingText] = useState<string | null>(null);
@@ -129,9 +129,11 @@ export default function OrchestrationPage() {
   const [isInitializing, setIsInitializing] = useState(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [show3D, setShow3D] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
+  const [selectedStyle, setSelectedStyle] = useState<StylePreset>(STYLE_PRESETS[0]);
+  const [showImmersiveViewer, setShowImmersiveViewer] = useState(false);
+  const [immersiveConcept, setImmersiveConcept] = useState<DesignConcept | null>(null);
 
   // Sync current session ID if it gets lost
   useEffect(() => {
@@ -211,7 +213,6 @@ export default function OrchestrationPage() {
       designPrompt: null,
       designImage: null,
       designImages: [],
-      model3DUrl: null,
       costBreakdown: null,
       timestamp: Date.now(),
     };
@@ -245,7 +246,6 @@ export default function OrchestrationPage() {
         designPrompt: null,
         designImage: null,
         designImages: [],
-        model3DUrl: null,
         costBreakdown: null,
         timestamp: Date.now(),
       };
@@ -316,19 +316,34 @@ export default function OrchestrationPage() {
 
   const handleGenerateDesign = async (prompt: string, overrideSessionId?: string) => {
     const targetSessionId = overrideSessionId || currentSessionId;
-    if (!targetSessionId) return;
+    if (!targetSessionId || !prompt?.trim()) return;
     setIsGeneratingImage(true);
     
     // AUTO-TRIGGER: Launch cost estimation entirely in parallel so it isn't blocked by image failure
     handleEstimateCost(prompt, undefined, targetSessionId);
 
     try {
+      // Enhance the prompt using the selected style preset keywords
+      let enhancedPrompt = prompt;
+      try {
+        const result = await enhancePrompt(prompt, selectedStyle.keywords);
+        // Only use enhanced result if it's meaningful
+        if (result && result.trim().length > 0) {
+          enhancedPrompt = result;
+          console.log(`[Style] Enhanced prompt with '${selectedStyle.name}' style`);
+        }
+      } catch (err) {
+        console.warn('[Style] Prompt enhancement failed, using original prompt', err);
+      }
+
+      // Safety: ensure we never pass an empty prompt
+      const finalPrompt = enhancedPrompt?.trim() || prompt;
+
       // Generate 4 design variants in parallel
-      const images = await generateMultipleDesignImages(prompt, 4, imageSize);
+      const images = await generateMultipleDesignImages(finalPrompt, 4, imageSize);
       updateSession(targetSessionId, { 
         designImages: images, 
-        designImage: images[0],  // Auto-select first variant
-        model3DUrl: null          // Reset 3D when regenerating
+        designImage: images[0]
       });
       triggerSuccessFeedback();
     } catch (error) {
@@ -338,34 +353,16 @@ export default function OrchestrationPage() {
     }
   };
 
-  const handleGenerate3D = async (imageUrl: string, overrideSessionId?: string) => {
-    const targetSessionId = overrideSessionId || currentSessionId;
-    if (!targetSessionId) return;
-
-    setIsGenerating3D(true);
-    try {
-      const response = await fetch('/api/generate-3d', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageUrl })
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        console.error("3D generation API error:", data);
-        alert(`3D generation failed: ${data.error || 'Unknown error'}`);
-        return;
-      }
-      if (data.modelUrl) {
-        updateSession(targetSessionId, { model3DUrl: data.modelUrl });
-        setShow3D(true);
-        triggerSuccessFeedback();
-      }
-    } catch (e) {
-      console.error("3D model generation failed", e);
-      alert("3D generation failed. Check the server console for details.");
-    } finally {
-      setIsGenerating3D(false);
-    }
+  const handleEnterRoom = (imageUrl: string) => {
+    const concept: DesignConcept = {
+      id: currentSessionId || 'viewer',
+      url: imageUrl,
+      prompt: currentSession?.designPrompt || '',
+      style: selectedStyle.name,
+      timestamp: Date.now(),
+    };
+    setImmersiveConcept(concept);
+    setShowImmersiveViewer(true);
   };
 
   const handleEstimateCost = async (prompt: string, constraints?: string, overrideSessionId?: string) => {
@@ -884,6 +881,35 @@ export default function OrchestrationPage() {
                 )}
               </div>
 
+              {/* ── Style Preset Selector (from StudioAI) ── */}
+              <div className="px-8 pt-5 pb-3 border-b border-white/5 bg-black/10">
+                <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center gap-2">
+                    <Palette className="h-3.5 w-3.5 text-cyan-400" />
+                    <label className="text-[10px] uppercase tracking-[0.2em] font-bold text-white/30">Style Preset</label>
+                  </div>
+                  <span className="text-[10px] text-cyan-400 font-semibold italic">{selectedStyle.name} Selected</span>
+                </div>
+                <div className="grid grid-cols-3 md:grid-cols-6 gap-2">
+                  {STYLE_PRESETS.map((style) => (
+                    <button
+                      key={style.id}
+                      onClick={() => setSelectedStyle(style)}
+                      className={cn(
+                        "py-2 px-3 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all duration-200",
+                        selectedStyle.id === style.id
+                          ? "bg-cyan-500/15 border border-cyan-400/30 text-cyan-400 shadow-[0_0_12px_rgba(6,182,212,0.15)]"
+                          : "bg-white/5 border border-white/5 text-white/40 hover:border-white/20 hover:text-white/70"
+                      )}
+                      title={style.description}
+                      id={`style-${style.id}`}
+                    >
+                      {style.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {!currentSession?.designPrompt ? (
                 <div className="flex-1 flex flex-col items-center justify-center text-center space-y-6">
                   <div className="h-24 w-24 rounded-[2.5rem] bg-white/5 flex items-center justify-center border border-white/10 shadow-2xl relative">
@@ -967,7 +993,7 @@ export default function OrchestrationPage() {
                             key={idx}
                             whileHover={{ scale: 1.04 }}
                             whileTap={{ scale: 0.97 }}
-                            onClick={() => updateSession(currentSessionId!, { designImage: img, model3DUrl: null })}
+                            onClick={() => updateSession(currentSessionId!, { designImage: img })}
                             className={cn(
                               "relative rounded-2xl overflow-hidden border-2 cursor-pointer transition-all aspect-square shadow-lg",
                               currentSession.designImage === img 
@@ -990,53 +1016,35 @@ export default function OrchestrationPage() {
                     </div>
                   )}
 
-                  {/* ── Selected Design Preview + 3D Controls ── */}
+                  {/* ── Selected Design Preview + Enter Room (StudioAI 3D View) ── */}
                   {currentSession.designImage && !isGeneratingImage && (
                     <>
                       <div className="flex items-center justify-between">
                         <h3 className="text-xs font-bold uppercase tracking-[0.2em] text-white/40">Selected Design Preview</h3>
                         <div className="flex items-center gap-2">
-                          {!currentSession?.model3DUrl && (
-                            <Button 
-                              onClick={() => handleGenerate3D(currentSession.designImage!)} 
-                              disabled={isGenerating3D}
-                              size="sm" 
-                              className="h-7 text-[10px] tracking-wider uppercase font-bold bg-[#A8FF00] text-black hover:bg-[#8CD300] transition-colors"
-                            >
-                              {isGenerating3D ? "Generating 3D..." : "Generate 3D"}
-                            </Button>
-                          )}
-                          {currentSession?.model3DUrl && (
-                            <button
-                              onClick={() => setShow3D(!show3D)}
-                              className={cn(
-                                "px-3 py-1 text-[10px] font-bold rounded-lg transition-all border",
-                                show3D ? "bg-white text-black border-white" : "border-white/20 text-white/60 hover:bg-white/10"
-                              )}
-                            >
-                              {show3D ? "View 2D" : "View 3D"}
-                            </button>
-                          )}
+                          <Button 
+                            onClick={() => handleEnterRoom(currentSession.designImage!)} 
+                            size="sm" 
+                            className="h-7 text-[10px] tracking-wider uppercase font-bold bg-[#A8FF00] text-black hover:bg-[#8CD300] transition-colors"
+                          >
+                            Enter Room
+                          </Button>
                         </div>
                       </div>
                     
                       <div 
-                        className={`flex-[2] relative rounded-[2.5rem] overflow-hidden border border-white/10 bg-white/5 min-h-[500px] group shadow-2xl ${show3D && currentSession?.model3DUrl ? '' : 'cursor-pointer'}`}
+                        className="flex-[2] relative rounded-[2.5rem] overflow-hidden border border-white/10 bg-white/5 min-h-[500px] group shadow-2xl cursor-pointer"
                         onClick={() => {
-                            if (currentSession?.designImage && !(show3D && currentSession?.model3DUrl)) {
+                            if (currentSession?.designImage) {
                               setSelectedImage(currentSession.designImage);
                             }
                           }}>
-                        {show3D && currentSession?.model3DUrl ? (
-                          <ModelViewer modelUrl={currentSession.model3DUrl} prompt={currentSession?.designPrompt || ""} />
-                        ) : (
-                          <img 
-                            src={currentSession.designImage} 
-                            alt="Selected Design" 
-                            className="w-full h-full object-cover transition-transform duration-1000 group-hover:scale-105"
-                            referrerPolicy="no-referrer"
-                          />
-                        )}
+                        <img 
+                          src={currentSession.designImage} 
+                          alt="Selected Design" 
+                          className="w-full h-full object-cover transition-transform duration-1000 group-hover:scale-105"
+                          referrerPolicy="no-referrer"
+                        />
                       </div>
                     </>
                   )}
@@ -1090,25 +1098,23 @@ export default function OrchestrationPage() {
               transition={{ type: "spring", damping: 25, stiffness: 300 }}
               className="relative overflow-hidden rounded-[2.5rem] border border-white/20 shadow-2xl bg-black aspect-video"
             >
-              {show3D && currentSession?.model3DUrl ? (
-                <ModelViewer modelUrl={currentSession.model3DUrl} prompt={currentSession?.designPrompt || ""} />
-              ) : (
-                <img 
-                  src={selectedImage} 
-                  alt="High Resolution Design" 
-                  className="w-full h-full object-cover"
-                  referrerPolicy="no-referrer"
-                />
-              )}
+              <img 
+                src={selectedImage} 
+                alt="High Resolution Design" 
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
+              />
             </motion.div>
             
             <div className="flex flex-wrap items-center justify-center gap-3 bg-white/5 p-4 rounded-[2rem] border border-white/10 backdrop-blur-md">
-               <Button 
-                variant={show3D ? "secondary" : "outline"}
-                onClick={() => setShow3D(!show3D)}
-                className="gap-2 h-12 px-6 rounded-xl border-white/10"
+              <Button 
+                onClick={() => {
+                  setSelectedImage(null);
+                  handleEnterRoom(selectedImage);
+                }}
+                className="gap-2 h-12 px-6 rounded-xl bg-[#A8FF00] text-black hover:bg-[#8CD300] border-0"
               >
-                {show3D ? "View 2D Image" : "View 3D Model"}
+                Enter Room
               </Button>
 
               <Button 
@@ -1152,6 +1158,19 @@ export default function OrchestrationPage() {
             </div>
           </div>
         </motion.div>
+      )}
+    </AnimatePresence>
+
+    {/* StudioAI Immersive 3D Viewer */}
+    <AnimatePresence>
+      {showImmersiveViewer && immersiveConcept && (
+        <Viewer3D 
+          design={immersiveConcept} 
+          onClose={() => {
+            setShowImmersiveViewer(false);
+            setImmersiveConcept(null);
+          }} 
+        />
       )}
     </AnimatePresence>
   </motion.div>
